@@ -159,13 +159,13 @@ public interface GeTerminalConfig extends Config {
 
     @ConfigItem(
             keyName = "enableLocalBridge",
-            name = "Local Web Bridge (127.0.0.1)",
-            description = "Allow the GE Terminal web app to send flip intents directly to RuneLite over localhost",
+            name = "Local Web Bridge (127.0.0.1, Opt-in)",
+            description = "Opt-in: allow allowlisted GE Terminal web app origins to queue flip intents over localhost",
             section = syncSection,
             position = 3
     )
     default boolean enableLocalBridge() {
-        return true;
+        return false;
     }
 
     @ConfigItem(
@@ -177,6 +177,29 @@ public interface GeTerminalConfig extends Config {
     )
     default int localBridgePort() {
         return 8477;
+    }
+
+    @ConfigItem(
+            keyName = "localBridgeAllowedOrigins",
+            name = "Bridge Allowed Origins",
+            description = "Comma-separated browser origins allowed to call the local bridge (e.g. https://your-app.vercel.app)",
+            section = syncSection,
+            position = 5
+    )
+    default String localBridgeAllowedOrigins() {
+        return "http://localhost:3000,http://127.0.0.1:3000";
+    }
+
+    @ConfigItem(
+            keyName = "localBridgeToken",
+            name = "Local Bridge Token (Optional)",
+            description = "Optional shared secret required in X-GE-Terminal-Token header on local bridge requests",
+            secret = true,
+            section = syncSection,
+            position = 6
+    )
+    default String localBridgeToken() {
+        return "";
     }
 
     @ConfigItem(

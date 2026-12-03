@@ -13,7 +13,8 @@ repositories {
     mavenCentral()
 }
 
-def runeLiteVersion = 'latest.release'
+// Pin an explicit RuneLite release for reproducible builds (override with -PruneLiteVersion=...)
+def runeLiteVersion = findProperty('runeLiteVersion') ?: '1.12.24'
 def pluginTestMainClass = 'com.geterminal.GeTerminalPluginTest'
 
 dependencies {
@@ -65,7 +66,15 @@ tasks.register('previewCard', JavaExec) {
     mainClass = 'com.geterminal.preview.GeItemCardPreview'
 }
 
+// Clean plugin-only JAR (excludes tests, JUnit, and bundled RuneLite client)
+tasks.named('jar') {
+    archiveBaseName.set(rootProject.name)
+    archiveClassifier.set('')
+}
+
+// Local developer launcher fat JAR (bundles RuneLite client + test harness; do NOT distribute)
 tasks.register('shadowJar', Jar) {
+    description = 'Build local dev launcher fat JAR (includes RuneLite client and test harness; dev-only)'
     dependsOn configurations.testRuntimeClasspath
     manifest {
         attributes('Main-Class': pluginTestMainClass, 'Multi-Release': true)
@@ -83,7 +92,7 @@ tasks.register('shadowJar', Jar) {
     exclude 'META-INF/*.DSA'
     exclude 'META-INF/*.RSA'
     exclude '**/module-info.class'
-    group = BasePlugin.BUILD_GROUP
-    archiveClassifier.set('shadow')
+    group = 'development'
+    archiveClassifier.set('dev-shadow')
     archiveFileName.set("${rootProject.name}-${project.version}-all.jar")
 }

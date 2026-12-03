@@ -12,10 +12,11 @@ import com.geterminal.ui.GeTerminalPanel;
 import com.geterminal.ui.Palette;
 import com.google.gson.Gson;
 import com.google.inject.Provides;
-import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
@@ -56,6 +57,11 @@ import okhttp3.OkHttpClient;
         tags = {"grand", "exchange", "ge", "flipping", "merchanting", "terminal"}
 )
 public class GeTerminalPlugin extends Plugin {
+    public enum InputFillMode {
+        PRICE,
+        QUANTITY
+    }
+
     @Inject
     private Client client;
 
@@ -86,7 +92,9 @@ public class GeTerminalPlugin extends Plugin {
     private FlipLogEngine flipLogEngine;
     private WikiPriceClient wikiPriceClient;
     private SelfHostedSyncClient syncClient;
-    private LocalBridgeServer localBridgeServer;
+    private final Object bridgeLock = new Object();
+    private volatile LocalBridgeServer localBridgeServer;
+    private volatile int activeBridgePort = -1;
 
     private GeEvidenceOverlay evidenceOverlay;
     private OrderTicketOverlay orderTicketOverlay;
@@ -99,6 +107,7 @@ public class GeTerminalPlugin extends Plugin {
 
     private volatile String activeRsn = "";
     private volatile boolean loggedIn = false;
+    private volatile boolean slotsHydratedForSession = false;
     private volatile boolean navAdded = false;
     private volatile long sessionStartMs;
     private final AtomicLong activeElapsedMs = new AtomicLong(0L);
@@ -113,26 +122,16 @@ public class GeTerminalPlugin extends Plugin {
         sessionStartMs = System.currentTimeMillis();
         activeElapsedMs.set(0L);
         loggedIn = false;
+        slotsHydratedForSession = false;
         navAdded = false;
 
         File storageDir = new File(RuneLite.RUNELITE_DIR, "ge-terminal");
-        flipLogEngine = new FlipLogEngine(storageDir, gson);
+        flipLogEngine = new FlipLogEngine(storageDir, gson, true);
         applyRetentionAll();
         wikiPriceClient = new WikiPriceClient(okHttpClient, gson);
         syncClient = new SelfHostedSyncClient(okHttpClient, gson);
 
-        if (config.enableLocalBridge()) {
-            localBridgeServer = new LocalBridgeServer(gson, () -> activeRsn, queued -> {
-                log.info("Queued flip from web app: {} (id={}) buy={} sell={} qty={}",
-                        queued.itemName, queued.itemId, queued.buyPrice, queued.sellPrice, queued.quantity);
-                refreshPanelSafe();
-            });
-            try {
-                localBridgeServer.start(config.localBridgePort());
-            } catch (Throwable ex) {
-                log.warn("Could not start local bridge on 127.0.0.1:{}: {}", config.localBridgePort(), ex.getMessage());
-            }
-        }
+        syncLocalBridgeState();
 
         evidenceOverlay = new GeEvidenceOverlay(client, this, config, flipLogEngine, wikiPriceClient);
         orderTicketOverlay = new OrderTicketOverlay(client, this, config, flipLogEngine, wikiPriceClient);
@@ -183,6 +182,9 @@ public class GeTerminalPlugin extends Plugin {
         clientThread.invokeLater(() -> {
             loggedIn = client.getGameState() == GameState.LOGGED_IN;
             capturePlayerName();
+            if (loggedIn && !activeRsn.isEmpty()) {
+                hydrateActiveGeOffers();
+            }
             refreshPanelSafe();
         });
         log.info("GE Terminal started (display-only, local-first)");
@@ -191,6 +193,7 @@ public class GeTerminalPlugin extends Plugin {
     @Override
     protected void shutDown() {
         loggedIn = false;
+        slotsHydratedForSession = false;
         activeRsn = "";
 
         if (wikiPollTask != null) {
@@ -209,9 +212,10 @@ public class GeTerminalPlugin extends Plugin {
             syncClient.shutdown();
             syncClient = null;
         }
-        if (localBridgeServer != null) {
-            localBridgeServer.stop();
-            localBridgeServer = null;
+        stopLocalBridge();
+        if (flipLogEngine != null) {
+            flipLogEngine.shutdown();
+            flipLogEngine = null;
         }
         if (overlayManager != null) {
             if (evidenceOverlay != null) overlayManager.remove(evidenceOverlay);
@@ -236,6 +240,7 @@ public class GeTerminalPlugin extends Plugin {
         GameState state = event.getGameState();
         if (state == GameState.LOGIN_SCREEN || state == GameState.LOGIN_SCREEN_AUTHENTICATOR) {
             loggedIn = false;
+            slotsHydratedForSession = false;
             activeRsn = "";
             refreshPanelSafe();
             return;
@@ -248,6 +253,10 @@ public class GeTerminalPlugin extends Plugin {
             if (!wasLoggedIn || (!prevRsn.isEmpty() && !prevRsn.equals(activeRsn))) {
                 sessionStartMs = System.currentTimeMillis();
                 activeElapsedMs.set(0L);
+                slotsHydratedForSession = false;
+            }
+            if (!activeRsn.isEmpty() && !slotsHydratedForSession) {
+                hydrateActiveGeOffers();
             }
             refreshPanelSafe();
         }
@@ -258,8 +267,14 @@ public class GeTerminalPlugin extends Plugin {
         if (activeRsn.isEmpty()) {
             capturePlayerName();
             if (!activeRsn.isEmpty()) {
+                if (!slotsHydratedForSession) {
+                    hydrateActiveGeOffers();
+                }
                 refreshPanelSafe();
             }
+        } else if (loggedIn && !slotsHydratedForSession) {
+            hydrateActiveGeOffers();
+            refreshPanelSafe();
         }
     }
 
@@ -268,7 +283,8 @@ public class GeTerminalPlugin extends Plugin {
         if (!"geterminal".equals(event.getGroup())) {
             return;
         }
-        if ("showSidebarPanel".equals(event.getKey()) && clientToolbar != null && navButton != null) {
+        String key = event.getKey();
+        if ("showSidebarPanel".equals(key) && clientToolbar != null && navButton != null) {
             final boolean show = config.showSidebarPanel();
             final NavigationButton btn = navButton;
             SwingUtilities.invokeLater(() -> {
@@ -281,8 +297,14 @@ public class GeTerminalPlugin extends Plugin {
                 }
             });
         }
-        if ("historyRetentionDays".equals(event.getKey()) || "maxRecordedFlips".equals(event.getKey())) {
+        if ("historyRetentionDays".equals(key) || "maxRecordedFlips".equals(key)) {
             applyRetentionAll();
+        }
+        if ("enableLocalBridge".equals(key)
+                || "localBridgePort".equals(key)
+                || "localBridgeAllowedOrigins".equals(key)
+                || "localBridgeToken".equals(key)) {
+            syncLocalBridgeState();
         }
         refreshPanelSafe();
     }
@@ -300,11 +322,7 @@ public class GeTerminalPlugin extends Plugin {
         }
 
         int itemId = offer.getItemId();
-        String itemName = "";
-        if (itemId > 0) {
-            ItemComposition comp = itemManager.getItemComposition(itemId);
-            itemName = comp != null && comp.getName() != null ? comp.getName() : ("Item #" + itemId);
-        }
+        String itemName = resolveItemName(itemId);
 
         long offerPrice = Math.max(0L, offer.getPrice());
         long offerSpent = resolveOfferSpent(offer.getSpent(), offerPrice, offer.getQuantitySold());
@@ -331,9 +349,123 @@ public class GeTerminalPlugin extends Plugin {
         refreshPanelSafe();
     }
 
+    private void hydrateActiveGeOffers() {
+        FlipLogEngine engine = flipLogEngine;
+        String rsn = activeRsn;
+        if (engine == null || rsn == null || rsn.isEmpty() || client.getGameState() != GameState.LOGGED_IN) {
+            return;
+        }
+        GrandExchangeOffer[] offers = client.getGrandExchangeOffers();
+        if (offers == null) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        int count = Math.min(8, offers.length);
+        for (int slot = 0; slot < count; slot++) {
+            GrandExchangeOffer offer = offers[slot];
+            if (offer == null) {
+                continue;
+            }
+            int itemId = offer.getItemId();
+            long offerPrice = Math.max(0L, offer.getPrice());
+            long offerSpent = resolveOfferSpent(offer.getSpent(), offerPrice, offer.getQuantitySold());
+            engine.hydrateLiveSlot(
+                    rsn,
+                    slot,
+                    itemId,
+                    resolveItemName(itemId),
+                    offer.getState(),
+                    offerPrice,
+                    offer.getTotalQuantity(),
+                    offer.getQuantitySold(),
+                    offerSpent,
+                    nowMs);
+        }
+        slotsHydratedForSession = true;
+    }
+
+    private String resolveItemName(int itemId) {
+        if (itemId <= 0) {
+            return "";
+        }
+        ItemComposition comp = itemManager.getItemComposition(itemId);
+        return comp != null && comp.getName() != null ? comp.getName() : ("Item #" + itemId);
+    }
+
+    private void syncLocalBridgeState() {
+        synchronized (bridgeLock) {
+            if (!config.enableLocalBridge()) {
+                stopLocalBridge();
+                return;
+            }
+            int rawPort = config.localBridgePort();
+            int desiredPort = (rawPort < 1024 || rawPort > 65535) ? LocalBridgeServer.DEFAULT_PORT : rawPort;
+            String origins = config.localBridgeAllowedOrigins();
+            String token = config.localBridgeToken();
+
+            if (localBridgeServer != null
+                    && activeBridgePort == desiredPort
+                    && localBridgeServer.getBoundPort() > 0) {
+                localBridgeServer.updateSecurityConfig(origins, token);
+                return;
+            }
+
+            stopLocalBridge();
+            LocalBridgeServer bridge = new LocalBridgeServer(
+                    gson,
+                    () -> activeRsn,
+                    queued -> {
+                        log.info("Queued flip from web app: {} (id={}) buy={} sell={} qty={}",
+                                queued.itemName, queued.itemId, queued.buyPrice, queued.sellPrice, queued.quantity);
+                        refreshPanelSafe();
+                    },
+                    this::refreshPanelSafe,
+                    origins,
+                    token);
+            try {
+                bridge.start(desiredPort);
+                localBridgeServer = bridge;
+                activeBridgePort = desiredPort;
+            } catch (Throwable ex) {
+                bridge.stop();
+                log.warn("Could not start local bridge on 127.0.0.1:{}: {}", desiredPort, ex.getMessage());
+            }
+        }
+    }
+
+    private void stopLocalBridge() {
+        synchronized (bridgeLock) {
+            if (localBridgeServer != null) {
+                localBridgeServer.stop();
+                localBridgeServer = null;
+            }
+            activeBridgePort = -1;
+        }
+    }
+
+    public List<LocalBridgeServer.QueuedFlip> getQueuedFlips() {
+        LocalBridgeServer bridge = localBridgeServer;
+        return bridge != null ? bridge.getQueuedFlips() : Collections.emptyList();
+    }
+
+    public boolean dismissQueuedFlip(int itemId) {
+        LocalBridgeServer bridge = localBridgeServer;
+        if (bridge == null) {
+            return false;
+        }
+        return bridge.dismissQueuedFlip(itemId);
+    }
+
+    public void clearQueuedFlips() {
+        LocalBridgeServer bridge = localBridgeServer;
+        if (bridge != null) {
+            bridge.clearQueuedFlips();
+        }
+    }
+
     /**
-     * Normalizes RuneLite's 64-bit GE spent total, recovering cleanly from zero-spent edge cases
-     * or sign-extended negative 32-bit overflow values on >2.147B offers.
+     * Normalizes RuneLite's GE spent total, recovering cleanly from zero-spent edge cases,
+     * sign-extended negative 32-bit values (2.147B–4.294B), and positive >4.294B 32-bit wraparounds.
      */
     static long resolveOfferSpent(long rawSpent, long rawPrice, int filledQty) {
         long price = Math.max(0L, rawPrice);
@@ -341,7 +473,26 @@ public class GeTerminalPlugin extends Plugin {
         if (filledQty > 0 && price > 0L) {
             try {
                 long expectedGross = Math.multiplyExact(price, (long) filledQty);
-                if (spent == 0L || (expectedGross > 0xFFFFFFFFL && rawSpent < 0L && spent < expectedGross / 2L)) {
+                if (spent == 0L) {
+                    return expectedGross;
+                }
+                // RuneLite's GrandExchangeOffer.getSpent() is a signed 32-bit int.
+                // Totals > 2^32 - 1 (4.294B) wrap modulo 2^32 and can land on a positive 32-bit int.
+                if (expectedGross > 0xFFFFFFFFL
+                        && rawSpent >= Integer.MIN_VALUE
+                        && rawSpent <= Integer.MAX_VALUE) {
+                    long mod = 1L << 32;
+                    long unsignedLow = Integer.toUnsignedLong((int) rawSpent);
+                    long wraps = (expectedGross - unsignedLow) / mod;
+                    if (wraps > 0L) {
+                        long reconstructed = Math.addExact(unsignedLow, Math.multiplyExact(wraps, mod));
+                        if (reconstructed > 0L && reconstructed <= expectedGross) {
+                            return reconstructed;
+                        }
+                        return expectedGross;
+                    }
+                }
+                if (expectedGross > 0xFFFFFFFFL && rawSpent < 0L && spent < expectedGross / 2L) {
                     return expectedGross;
                 }
             } catch (ArithmeticException overflow) {
@@ -352,14 +503,27 @@ public class GeTerminalPlugin extends Plugin {
     }
 
     /**
-     * Opt-in helper (off by default) that writes a suggested integer into an already-open GE chat input box.
+     * Opt-in helper (off by default) that writes a suggested price into an already-open GE price chatbox.
      */
     public void fillOpenGeInput(long value) {
-        if (!config.enableClickToFill() || value <= 0L || value > Integer.MAX_VALUE) {
+        fillOpenGeInput(value, InputFillMode.PRICE);
+    }
+
+    /**
+     * Opt-in helper (off by default) that writes a suggested integer into an already-open GE chat input box
+     * matching the requested mode (PRICE or QUANTITY). Strictly verifies the GE offer setup container is open
+     * and never submits offers or clicks buttons.
+     */
+    public void fillOpenGeInput(long value, InputFillMode mode) {
+        if (!config.enableClickToFill() || mode == null || value <= 0L || value > Integer.MAX_VALUE) {
             return;
         }
         clientThread.invokeLater(() -> {
             if (client.getGameState() != GameState.LOGGED_IN) {
+                return;
+            }
+            Widget offerSetup = client.getWidget(ComponentID.GRAND_EXCHANGE_OFFER_CONTAINER);
+            if (offerSetup == null || offerSetup.isHidden()) {
                 return;
             }
             Widget input = client.getWidget(ComponentID.CHATBOX_FULL_INPUT);
@@ -367,14 +531,24 @@ public class GeTerminalPlugin extends Plugin {
             if (input == null || input.isHidden() || title == null || title.isHidden()) {
                 return;
             }
-            String prompt = title.getText() != null ? title.getText().toLowerCase(Locale.ROOT) : "";
-            if (!prompt.contains("price") && !prompt.contains("many") && !prompt.contains("wish")) {
+            if (!isPromptMatchingMode(title.getText(), mode)) {
                 return;
             }
             String text = String.valueOf(value);
             client.setVarcStrValue(VarClientStr.INPUT_TEXT, text);
             input.setText(text + "*");
         });
+    }
+
+    static boolean isPromptMatchingMode(String titleText, InputFillMode mode) {
+        if (titleText == null || mode == null) {
+            return false;
+        }
+        String prompt = titleText.toLowerCase(Locale.ROOT);
+        if (mode == InputFillMode.PRICE) {
+            return prompt.contains("price");
+        }
+        return prompt.contains("many") || prompt.contains("wish");
     }
 
     private void applyRetentionAll() {

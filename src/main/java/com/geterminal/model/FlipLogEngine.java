@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -25,6 +26,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.GrandExchangeOfferState;
@@ -41,20 +50,167 @@ public class FlipLogEngine {
     public static final double STALE_FILL_MULTIPLIER = 1.5;
     public static final long DEFAULT_MEDIAN_FILL_MS = 60L * 60_000L;
 
+    static final int MAX_IMPORTED_KEYS_DEFAULT = 50_000;
+    private static final long LIVE_IMPORT_FUZZY_WINDOW_MS = 5_000L;
     private static final Pattern WINDOWS_RESERVED_NAME =
             Pattern.compile("^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$");
     private static final int MAX_RSN_FILENAME_LEN = 64;
 
+    private static final class KpiCache {
+        boolean countsValid;
+        int winsExclMc;
+        int totalFlipsExclMc;
+
+        boolean sessionValid;
+        long sessionSinceMs;
+        long sessionPnl;
+
+        boolean dailyValid;
+        long dailyCachedAtMs;
+        long dailyValidUntilMs;
+        long dailyPnl;
+
+        boolean weeklyValid;
+        long weeklyCachedAtMs;
+        long weeklyValidUntilMs;
+        long weeklyPnl;
+    }
+
     private final File storageDir;
     private final Gson gson;
+    private final boolean asyncPersistence;
     private final Map<String, RsnLedgerState> ledgers = new HashMap<>();
     private final Map<String, SlotSnapshot[]> liveSlots = new HashMap<>();
-    private final Map<String, String[]> lastOfferFingerprints = new HashMap<>();
+    private final Map<String, KpiCache> kpiCaches = new HashMap<>();
+
+    private final ExecutorService saveExecutor;
+    private final ConcurrentHashMap<String, RsnLedgerState> pendingSaves = new ConcurrentHashMap<>();
+    private final Set<String> scheduledSaveKeys = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed = false;
 
     public FlipLogEngine(File storageDir, Gson gson) {
+        this(storageDir, gson, true);
+    }
+
+    public FlipLogEngine(File storageDir, Gson gson, boolean asyncPersistence) {
         this.storageDir = storageDir;
         this.gson = gson;
+        this.asyncPersistence = asyncPersistence;
+        if (asyncPersistence) {
+            this.saveExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "ge-terminal-ledger-io");
+                t.setDaemon(true);
+                return t;
+            });
+        } else {
+            this.saveExecutor = null;
+        }
         loadAllExisting();
+    }
+
+    /**
+     * Blocks briefly until all queued background ledger writes have flushed to disk.
+     */
+    public void flush() {
+        if (!asyncPersistence || saveExecutor == null || saveExecutor.isShutdown()) {
+            return;
+        }
+        // Drain any remaining keys in case a submit is in flight
+        try {
+            Future<?> barrier = saveExecutor.submit(() -> {
+                for (String key : new ArrayList<>(pendingSaves.keySet())) {
+                    RsnLedgerState snap = pendingSaves.remove(key);
+                    if (snap != null) {
+                        writeLedgerAtomically(snap);
+                    }
+                }
+            });
+            barrier.get(5, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException | RejectedExecutionException ex) {
+            log.debug("Ledger flush wait interrupted/failed: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * Flushes pending ledger writes and shuts down the background persistence executor cleanly.
+     */
+    public void shutdown() {
+        flush();
+        closed = true;
+        if (saveExecutor != null) {
+            saveExecutor.shutdown();
+            try {
+                if (!saveExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    saveExecutor.shutdownNow();
+                }
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                saveExecutor.shutdownNow();
+            }
+        }
+    }
+
+    /**
+     * Hydrates a live GE slot snapshot on login/startup without emitting duplicate trades for
+     * already-terminal offers sitting uncollected in the Grand Exchange.
+     */
+    public synchronized void hydrateLiveSlot(
+            String rsn,
+            int slot,
+            int itemId,
+            String itemName,
+            GrandExchangeOfferState state,
+            long price,
+            int totalQty,
+            int filledQty,
+            long spent,
+            long nowMs) {
+        if (rsn == null || rsn.trim().isEmpty() || slot < 0 || slot > 7 || state == null) {
+            return;
+        }
+        String cleanRsn = rsn.trim();
+        String key = rsnKey(cleanRsn);
+        long safePrice = Math.max(0L, price);
+        int safeTotalQty = Math.max(0, totalQty);
+        int safeFilledQty = Math.max(0, filledQty);
+        long safeSpent = Math.max(0L, spent);
+
+        String fingerprint = buildSlotFingerprint(itemId, state, safePrice, safeTotalQty, safeFilledQty, safeSpent);
+        SlotSnapshot[] slots = ensureSlots(key, nowMs);
+        RsnLedgerState ledger = getOrLoadLedger(cleanRsn);
+
+        if (state == GrandExchangeOfferState.EMPTY || itemId <= 0) {
+            slots[slot] = SlotSnapshot.empty(slot, nowMs);
+            if (ledger.lastOfferFingerprints[slot] != null
+                    && !fingerprint.equals(ledger.lastOfferFingerprints[slot])) {
+                ledger.lastOfferFingerprints[slot] = fingerprint;
+                saveLedger(ledger);
+            }
+            return;
+        }
+
+        SlotSnapshot snap = new SlotSnapshot();
+        snap.slot = slot;
+        snap.itemId = itemId;
+        snap.itemName = (itemName != null && !itemName.trim().isEmpty())
+                ? itemName.trim()
+                : ("Item #" + itemId);
+        snap.state = state.name();
+        snap.price = safePrice;
+        snap.totalQty = safeTotalQty;
+        snap.filledQty = safeFilledQty;
+        snap.spent = safeSpent;
+        snap.openedAtMs = nowMs;
+        snap.lastFillAtMs = safeFilledQty > 0 ? nowMs : 0L;
+        snap.lastUpdatedMs = nowMs;
+        slots[slot] = snap;
+
+        if (!fingerprint.equals(ledger.lastOfferFingerprints[slot])) {
+            ledger.lastOfferFingerprints[slot] = fingerprint;
+            saveLedger(ledger);
+        }
     }
 
     public synchronized Optional<TradeEvent> onOfferChanged(
@@ -72,24 +228,30 @@ public class FlipLogEngine {
             return Optional.empty();
         }
         String cleanRsn = rsn.trim();
+        String key = rsnKey(cleanRsn);
         long safePrice = Math.max(0L, price);
         int safeTotalQty = Math.max(0, totalQty);
         int safeFilledQty = Math.max(0, filledQty);
         long safeSpent = Math.max(0L, spent);
 
-        String fingerprint = itemId + "|" + state.name() + "|" + safePrice + "|" + safeTotalQty + "|"
-                + safeFilledQty + "|" + safeSpent;
-        String[] fps = lastOfferFingerprints.computeIfAbsent(cleanRsn, k -> new String[8]);
-        if (fingerprint.equals(fps[slot])) {
+        RsnLedgerState ledger = getOrLoadLedger(cleanRsn);
+        String fingerprint = buildSlotFingerprint(itemId, state, safePrice, safeTotalQty, safeFilledQty, safeSpent);
+        String prevFingerprint = ledger.lastOfferFingerprints[slot];
+        if (fingerprint.equals(prevFingerprint)) {
             return Optional.empty();
         }
-        fps[slot] = fingerprint;
+        ledger.lastOfferFingerprints[slot] = fingerprint;
 
-        SlotSnapshot[] slots = ensureSlots(cleanRsn, nowMs);
+        SlotSnapshot[] slots = ensureSlots(key, nowMs);
         SlotSnapshot current = slots[slot];
 
         if (state == GrandExchangeOfferState.EMPTY || itemId <= 0) {
+            boolean wasTerminal = current != null && current.isTerminal();
+            boolean prevWasTerminal = isTerminalFingerprint(prevFingerprint);
             slots[slot] = SlotSnapshot.empty(slot, nowMs);
+            if (wasTerminal || prevWasTerminal) {
+                saveLedger(ledger);
+            }
             return Optional.empty();
         }
 
@@ -129,7 +291,15 @@ public class FlipLogEngine {
             return Optional.empty();
         }
 
-        RsnLedgerState ledger = getOrLoadLedger(cleanRsn);
+        long effectiveSpent = safeSpent > 0L
+                ? safeSpent
+                : (safePrice > 0L && safeFilledQty > 0 ? safeMultiply(safePrice, (long) safeFilledQty) : 0L);
+
+        // Record canonical dedup key so future Flipping Utilities JSON imports won't duplicate live trades.
+        String liveDedupKey = buildOfferDedupKey(
+                itemId, state.name(), slot, safePrice, safeFilledQty, effectiveSpent, nowMs);
+        ledger.importedOfferKeys.add(liveDedupKey);
+
         long taxPaid = 0L;
 
         if (terminalBuy) {
@@ -186,13 +356,11 @@ public class FlipLogEngine {
             }
             if (matchedAny) {
                 ledger.openLots.removeIf(lot -> lot.remainingQty <= 0);
-                saveLedger(ledger);
+                invalidateKpiCache(key);
             }
+            // Always persist terminal sell so lastOfferFingerprints & live dedup keys survive restart
+            saveLedger(ledger);
         }
-
-        long effectiveSpent = safeSpent > 0L
-                ? safeSpent
-                : (safePrice > 0L && safeFilledQty > 0 ? safeMultiply(safePrice, (long) safeFilledQty) : 0L);
 
         TradeEvent event = TradeEvent.builder()
                 .rsn(cleanRsn)
@@ -219,7 +387,7 @@ public class FlipLogEngine {
             }
             return empty;
         }
-        SlotSnapshot[] src = ensureSlots(rsn.trim(), System.currentTimeMillis());
+        SlotSnapshot[] src = ensureSlots(rsnKey(rsn), System.currentTimeMillis());
         SlotSnapshot[] copy = new SlotSnapshot[8];
         System.arraycopy(src, 0, copy, 0, 8);
         return copy;
@@ -262,7 +430,12 @@ public class FlipLogEngine {
     }
 
     public synchronized List<String> listKnownRsns() {
-        List<String> rsns = new ArrayList<>(ledgers.keySet());
+        List<String> rsns = new ArrayList<>(ledgers.size());
+        for (RsnLedgerState ledger : ledgers.values()) {
+            if (ledger != null && ledger.rsn != null && !ledger.rsn.trim().isEmpty()) {
+                rsns.add(ledger.rsn.trim());
+            }
+        }
         rsns.sort(String.CASE_INSENSITIVE_ORDER);
         return rsns;
     }
@@ -272,9 +445,11 @@ public class FlipLogEngine {
             return 0;
         }
         RsnLedgerState ledger = getOrLoadLedger(rsn.trim());
-        pruneOldLimits(ledger, nowMs);
         long sum = 0L;
         for (LimitEntry entry : ledger.limitEntries) {
+            if (entry == null) {
+                continue;
+            }
             long age = nowMs - entry.timestampMs;
             if (entry.itemId == itemId && age >= 0L && age <= FOUR_HOURS_MS && entry.quantity > 0) {
                 sum += entry.quantity;
@@ -344,55 +519,105 @@ public class FlipLogEngine {
         if (rsn == null || rsn.trim().isEmpty()) {
             return 0L;
         }
+        String cleanRsn = rsn.trim();
+        String key = rsnKey(cleanRsn);
+        KpiCache cache = getOrCreateKpiCache(key);
+        if (cache.sessionValid && cache.sessionSinceMs == sinceMs) {
+            return cache.sessionPnl;
+        }
         long sum = 0L;
-        for (FlipRecord rec : getOrLoadLedger(rsn.trim()).flips) {
+        for (FlipRecord rec : getOrLoadLedger(cleanRsn).flips) {
             if (rec.closedAtMs >= sinceMs) {
                 sum = safeAdd(sum, rec.netProfit);
             }
         }
+        cache.sessionSinceMs = sinceMs;
+        cache.sessionPnl = sum;
+        cache.sessionValid = true;
         return sum;
     }
 
     public synchronized long getDailyPnl(String rsn, long nowMs) {
-        return getSessionPnl(rsn, nowMs - ONE_DAY_MS);
+        if (rsn == null || rsn.trim().isEmpty()) {
+            return 0L;
+        }
+        String cleanRsn = rsn.trim();
+        String key = rsnKey(cleanRsn);
+        KpiCache cache = getOrCreateKpiCache(key);
+        if (cache.dailyValid && nowMs >= cache.dailyCachedAtMs && nowMs <= cache.dailyValidUntilMs) {
+            return cache.dailyPnl;
+        }
+        long sinceMs = nowMs - ONE_DAY_MS;
+        long sum = 0L;
+        long earliestExpiry = Long.MAX_VALUE;
+        for (FlipRecord rec : getOrLoadLedger(cleanRsn).flips) {
+            if (rec.closedAtMs >= sinceMs) {
+                sum = safeAdd(sum, rec.netProfit);
+                long expiry = safeAdd(rec.closedAtMs, ONE_DAY_MS);
+                if (expiry < earliestExpiry) {
+                    earliestExpiry = expiry;
+                }
+            }
+        }
+        cache.dailyCachedAtMs = nowMs;
+        cache.dailyValidUntilMs = earliestExpiry;
+        cache.dailyPnl = sum;
+        cache.dailyValid = true;
+        return sum;
     }
 
     public synchronized long getWeeklyPnl(String rsn, long nowMs) {
-        return getSessionPnl(rsn, nowMs - ONE_WEEK_MS);
+        if (rsn == null || rsn.trim().isEmpty()) {
+            return 0L;
+        }
+        String cleanRsn = rsn.trim();
+        String key = rsnKey(cleanRsn);
+        KpiCache cache = getOrCreateKpiCache(key);
+        if (cache.weeklyValid && nowMs >= cache.weeklyCachedAtMs && nowMs <= cache.weeklyValidUntilMs) {
+            return cache.weeklyPnl;
+        }
+        long sinceMs = nowMs - ONE_WEEK_MS;
+        long sum = 0L;
+        long earliestExpiry = Long.MAX_VALUE;
+        for (FlipRecord rec : getOrLoadLedger(cleanRsn).flips) {
+            if (rec.closedAtMs >= sinceMs) {
+                sum = safeAdd(sum, rec.netProfit);
+                long expiry = safeAdd(rec.closedAtMs, ONE_WEEK_MS);
+                if (expiry < earliestExpiry) {
+                    earliestExpiry = expiry;
+                }
+            }
+        }
+        cache.weeklyCachedAtMs = nowMs;
+        cache.weeklyValidUntilMs = earliestExpiry;
+        cache.weeklyPnl = sum;
+        cache.weeklyValid = true;
+        return sum;
     }
 
     public synchronized int getWinsExclMc(String rsn) {
         if (rsn == null || rsn.trim().isEmpty()) {
             return 0;
         }
-        int wins = 0;
-        for (FlipRecord rec : getOrLoadLedger(rsn.trim()).flips) {
-            if (!rec.marginCheck && rec.netProfit > 0L) {
-                wins++;
-            }
-        }
-        return wins;
+        return ensureCountStats(rsn.trim()).winsExclMc;
     }
 
     public synchronized int getTotalFlipsExclMc(String rsn) {
         if (rsn == null || rsn.trim().isEmpty()) {
             return 0;
         }
-        int total = 0;
-        for (FlipRecord rec : getOrLoadLedger(rsn.trim()).flips) {
-            if (!rec.marginCheck) {
-                total++;
-            }
-        }
-        return total;
+        return ensureCountStats(rsn.trim()).totalFlipsExclMc;
     }
 
     public synchronized double getWinRatePctExclMc(String rsn) {
-        int total = getTotalFlipsExclMc(rsn);
-        if (total == 0) {
+        if (rsn == null || rsn.trim().isEmpty()) {
             return 0.0;
         }
-        return ((double) getWinsExclMc(rsn) / (double) total) * 100.0;
+        KpiCache stats = ensureCountStats(rsn.trim());
+        if (stats.totalFlipsExclMc == 0) {
+            return 0.0;
+        }
+        return ((double) stats.winsExclMc / (double) stats.totalFlipsExclMc) * 100.0;
     }
 
     public synchronized long getActiveGpPerHour(String rsn, long sessionStartMs, long activeElapsedMs) {
@@ -415,10 +640,26 @@ public class FlipLogEngine {
         if (rsn == null || rsn.trim().isEmpty() || flipId == null || flipId.isEmpty()) {
             return false;
         }
-        RsnLedgerState ledger = getOrLoadLedger(rsn.trim());
-        for (FlipRecord rec : ledger.flips) {
+        String cleanRsn = rsn.trim();
+        RsnLedgerState ledger = getOrLoadLedger(cleanRsn);
+        for (int i = 0; i < ledger.flips.size(); i++) {
+            FlipRecord rec = ledger.flips.get(i);
             if (flipId.equals(rec.id)) {
-                rec.marginCheck = !rec.marginCheck;
+                // Replace with a new record instance so background serializer never observes in-place mutation
+                ledger.flips.set(i, new FlipRecord(
+                        rec.id,
+                        rec.rsn,
+                        rec.itemId,
+                        rec.itemName,
+                        rec.quantity,
+                        rec.buyUnitPrice,
+                        rec.sellUnitPrice,
+                        rec.taxPaid,
+                        rec.netProfit,
+                        rec.openedAtMs,
+                        rec.closedAtMs,
+                        !rec.marginCheck));
+                invalidateKpiCache(rsnKey(cleanRsn));
                 saveLedger(ledger);
                 return true;
             }
@@ -445,8 +686,9 @@ public class FlipLogEngine {
     }
 
     /**
-     * Prunes completed flips for the given RSN by retention age (days) and/or maximum count,
-     * persisting atomically if any flips were removed. Values &lt;= 0 mean unlimited.
+     * Prunes completed flips, stale abandoned open lots, and old dedup keys for the given RSN
+     * by retention age (days) and/or maximum count, persisting atomically if anything changed.
+     * Values &lt;= 0 mean unlimited for flips/lots (importedOfferKeys still obeys a safety cap).
      *
      * @return number of completed flips pruned
      */
@@ -454,18 +696,23 @@ public class FlipLogEngine {
         if (rsn == null || rsn.trim().isEmpty()) {
             return 0;
         }
-        if (retentionDays <= 0 && maxFlips <= 0) {
-            return 0;
-        }
-        RsnLedgerState ledger = getOrLoadLedger(rsn.trim());
-        int before = ledger.flips.size();
-        if (before == 0) {
-            return 0;
-        }
+        String cleanRsn = rsn.trim();
+        RsnLedgerState ledger = getOrLoadLedger(cleanRsn);
+        int flipsBefore = ledger.flips.size();
+        int lotsBefore = ledger.openLots.size();
+        int keysBefore = ledger.importedOfferKeys.size();
+        int limitsBefore = ledger.limitEntries.size();
+
+        pruneOldLimits(ledger, nowMs);
 
         if (retentionDays > 0) {
             long cutoffMs = nowMs - safeMultiply((long) retentionDays, ONE_DAY_MS);
             ledger.flips.removeIf(f -> f == null || f.closedAtMs < cutoffMs);
+            ledger.openLots.removeIf(lot -> lot == null || (lot.openedAtMs > 0L && lot.openedAtMs < cutoffMs));
+            ledger.importedOfferKeys.removeIf(k -> {
+                long ts = extractTimestampFromDedupKey(k);
+                return ts > 0L && ts < cutoffMs;
+            });
         }
 
         if (maxFlips > 0 && ledger.flips.size() > maxFlips) {
@@ -474,11 +721,27 @@ public class FlipLogEngine {
             ledger.flips.subList(0, toDrop).clear();
         }
 
-        int removed = before - ledger.flips.size();
-        if (removed > 0) {
+        int keyCap = maxFlips > 0
+                ? Math.max(maxFlips * 4, 1_000)
+                : MAX_IMPORTED_KEYS_DEFAULT;
+        if (ledger.importedOfferKeys.size() > keyCap) {
+            int dropKeys = ledger.importedOfferKeys.size() - keyCap;
+            ledger.importedOfferKeys.subList(0, dropKeys).clear();
+        }
+
+        int flipsRemoved = flipsBefore - ledger.flips.size();
+        boolean changed = flipsRemoved > 0
+                || ledger.openLots.size() != lotsBefore
+                || ledger.importedOfferKeys.size() != keysBefore
+                || ledger.limitEntries.size() != limitsBefore;
+
+        if (flipsRemoved > 0) {
+            invalidateKpiCache(rsnKey(cleanRsn));
+        }
+        if (changed) {
             saveLedger(ledger);
         }
-        return removed;
+        return flipsRemoved;
     }
 
     /**
@@ -520,13 +783,16 @@ public class FlipLogEngine {
 
         RsnLedgerState ledger = getOrLoadLedger(cleanRsn);
         Set<String> seenKeys = new HashSet<>(ledger.importedOfferKeys);
+        List<ParsedDedupKey> existingKeys = parseExistingDedupKeys(ledger.importedOfferKeys);
         int imported = 0;
+        boolean flipsAdded = false;
 
         for (ImportedOffer offer : extracted) {
             String key = offer.dedupKey();
-            if (!seenKeys.add(key)) {
+            if (seenKeys.contains(key) || matchesExistingLiveTrade(offer, existingKeys)) {
                 continue;
             }
+            seenKeys.add(key);
             ledger.importedOfferKeys.add(key);
 
             if (offer.isBuy) {
@@ -536,6 +802,7 @@ public class FlipLogEngine {
                 }
                 ledger.openLots.add(new OpenLot(
                         offer.itemId, offer.itemName, unitCost, offer.quantity, offer.quantity, offer.timeMs));
+                ledger.openLots.sort(Comparator.comparingLong(lot -> lot.openedAtMs));
             } else {
                 long unitSell = offer.spent > 0L ? (offer.spent / offer.quantity) : offer.price;
                 if (unitSell <= 0L) {
@@ -548,6 +815,10 @@ public class FlipLogEngine {
                         break;
                     }
                     if (lot.itemId != offer.itemId || lot.remainingQty <= 0) {
+                        continue;
+                    }
+                    // Never pair historical imported sells against newer pre-existing live open lots
+                    if (lot.openedAtMs > offer.timeMs) {
                         continue;
                     }
                     int take = Math.min(remainingToMatch, lot.remainingQty);
@@ -577,12 +848,16 @@ public class FlipLogEngine {
                             isMarginCheck));
                     lot.remainingQty -= take;
                     remainingToMatch -= take;
+                    flipsAdded = true;
                 }
                 ledger.openLots.removeIf(lot -> lot.remainingQty <= 0);
             }
             imported++;
         }
 
+        if (flipsAdded) {
+            invalidateKpiCache(rsnKey(cleanRsn));
+        }
         if (imported > 0) {
             saveLedger(ledger);
         }
@@ -606,15 +881,18 @@ public class FlipLogEngine {
                 JsonObject itemObj = itemEl.getAsJsonObject();
                 int fallbackItemId = readInt(itemObj, "itemId", readInt(itemObj, "id", 0));
                 String fallbackName = readString(itemObj, "itemName", readString(itemObj, "name", null));
+                boolean extractedFromHistory = false;
                 if (itemObj.has("history") && itemObj.get("history").isJsonObject()) {
                     JsonObject hist = itemObj.getAsJsonObject("history");
                     if (hist.has("standardisedOffers") && hist.get("standardisedOffers").isJsonArray()) {
                         collectOfferArray(hist.getAsJsonArray("standardisedOffers"), fallbackItemId, fallbackName, out);
+                        extractedFromHistory = true;
                     } else if (hist.has("compressedOfferList") && hist.get("compressedOfferList").isJsonArray()) {
                         collectOfferArray(hist.getAsJsonArray("compressedOfferList"), fallbackItemId, fallbackName, out);
+                        extractedFromHistory = true;
                     }
                 }
-                if (itemObj.has("offers") && itemObj.get("offers").isJsonArray()) {
+                if (!extractedFromHistory && itemObj.has("offers") && itemObj.get("offers").isJsonArray()) {
                     collectOfferArray(itemObj.getAsJsonArray("offers"), fallbackItemId, fallbackName, out);
                 }
             }
@@ -641,43 +919,70 @@ public class FlipLogEngine {
         if (itemId <= 0) {
             return null;
         }
-        String stateRaw = readString(o, "state", readString(o, "s", "")).toUpperCase(Locale.ROOT);
-        boolean isBuy;
-        if ("BOUGHT".equals(stateRaw) || "CANCELLED_BUY".equals(stateRaw)) {
-            isBuy = true;
-        } else if ("SOLD".equals(stateRaw) || "CANCELLED_SELL".equals(stateRaw)) {
-            isBuy = false;
-        } else {
-            // Skip in-progress or empty offers (BUYING, SELLING, EMPTY)
-            return null;
-        }
+
+        // In Flipping Utilities compressed JSON, "st" is state, "b" is buy boolean, and "s" is slot (int).
+        // Never read "s" as state!
+        String stateRaw = readString(o, "state", readString(o, "st", "")).trim().toUpperCase(Locale.ROOT);
+        int slot = readInt(o, "slot", readInt(o, "s", -1));
 
         int qty = readInt(o, "currentQuantityInTrade",
                 readInt(o, "cQIT",
                         readInt(o, "filledQty",
                                 readInt(o, "quantity",
-                                        readInt(o, "totalQuantityInTrade", 0)))));
+                                        readInt(o, "totalQuantityInTrade",
+                                                readInt(o, "tQIT", 0))))));
         if (qty <= 0) {
             return null;
         }
 
+        boolean isBuy;
+        if ("BOUGHT".equals(stateRaw) || "CANCELLED_BUY".equals(stateRaw)) {
+            isBuy = true;
+        } else if ("SOLD".equals(stateRaw) || "CANCELLED_SELL".equals(stateRaw)) {
+            isBuy = false;
+        } else if (stateRaw.isEmpty()) {
+            Boolean buyFlag = readOptionalBoolean(o, "buy");
+            if (buyFlag == null) {
+                buyFlag = readOptionalBoolean(o, "b");
+            }
+            if (buyFlag == null) {
+                return null;
+            }
+            int totalQty = readInt(o, "totalQuantityInTrade", readInt(o, "tQIT", qty));
+            if (totalQty > 0 && qty < totalQty) {
+                // Incomplete trade with no terminal state -> skip
+                return null;
+            }
+            isBuy = buyFlag;
+            stateRaw = isBuy ? "BOUGHT" : "SOLD";
+        } else {
+            // Skip in-progress or empty offers (BUYING, SELLING, EMPTY, unknown)
+            return null;
+        }
+
         long price = readLong(o, "price", readLong(o, "p", 0L));
-        long spent = readLong(o, "spent", 0L);
+        long spent = readLong(o, "spent", readLong(o, "tS", readLong(o, "totalSpent", 0L)));
         if (price <= 0L && spent <= 0L) {
             return null;
         }
         if (price <= 0L) {
             price = spent / qty;
         }
+        long effectiveSpent = spent > 0L ? spent : safeMultiply(price, (long) qty);
 
         long timeMs = readTimestampMs(o);
+        if (timeMs <= 0L) {
+            // Skip offers without a valid deterministic timestamp to preserve dedup idempotency
+            return null;
+        }
+
         String name = readString(o, "itemName", readString(o, "name", fallbackName));
         if (name == null || name.trim().isEmpty()) {
             name = "Item #" + itemId;
         } else {
             name = name.trim();
         }
-        return new ImportedOffer(itemId, name, isBuy, stateRaw, price, qty, Math.max(0L, spent), timeMs);
+        return new ImportedOffer(itemId, name, isBuy, stateRaw, slot, price, qty, Math.max(0L, effectiveSpent), timeMs);
     }
 
     private static long readTimestampMs(JsonObject o) {
@@ -689,7 +994,10 @@ public class FlipLogEngine {
             if (el.isJsonPrimitive()) {
                 if (el.getAsJsonPrimitive().isNumber()) {
                     long val = el.getAsLong();
-                    if (val > 0L && val < 10_000_000_000L) {
+                    if (val <= 0L) {
+                        continue;
+                    }
+                    if (val < 10_000_000_000L) {
                         return val * 1_000L;
                     }
                     return val;
@@ -698,10 +1006,16 @@ public class FlipLogEngine {
                     String s = el.getAsString().trim();
                     try {
                         long val = Long.parseLong(s);
-                        return (val > 0L && val < 10_000_000_000L) ? val * 1_000L : val;
+                        if (val <= 0L) {
+                            continue;
+                        }
+                        return val < 10_000_000_000L ? val * 1_000L : val;
                     } catch (NumberFormatException ignored) {
                         try {
-                            return Instant.parse(s).toEpochMilli();
+                            long epochMs = Instant.parse(s).toEpochMilli();
+                            if (epochMs > 0L) {
+                                return epochMs;
+                            }
                         } catch (RuntimeException ignoredIso) {
                             // Ignore unparseable timestamp string
                         }
@@ -709,7 +1023,7 @@ public class FlipLogEngine {
                 }
             }
         }
-        return System.currentTimeMillis();
+        return -1L;
     }
 
     private static int readInt(JsonObject o, String key, int fallback) {
@@ -745,11 +1059,122 @@ public class FlipLogEngine {
         }
     }
 
+    private static Boolean readOptionalBoolean(JsonObject o, String key) {
+        if (!o.has(key) || o.get(key).isJsonNull()) {
+            return null;
+        }
+        JsonElement el = o.get(key);
+        if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isBoolean()) {
+            return null;
+        }
+        return el.getAsBoolean();
+    }
+
+    static String buildOfferDedupKey(
+            int itemId, String state, int slot, long price, int quantity, long spent, long timeMs) {
+        return itemId + "|" + state + "|" + slot + "|" + price + "|" + quantity + "|" + spent + "|" + timeMs;
+    }
+
+    private static long extractTimestampFromDedupKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return -1L;
+        }
+        int lastSep = key.lastIndexOf('|');
+        if (lastSep < 0 || lastSep + 1 >= key.length()) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(key.substring(lastSep + 1));
+        } catch (NumberFormatException ex) {
+            return -1L;
+        }
+    }
+
+    private static final class ParsedDedupKey {
+        final int itemId;
+        final String state;
+        final int slot;
+        final long price;
+        final int quantity;
+        final long spent;
+        final long timeMs;
+
+        ParsedDedupKey(int itemId, String state, int slot, long price, int quantity, long spent, long timeMs) {
+            this.itemId = itemId;
+            this.state = state;
+            this.slot = slot;
+            this.price = price;
+            this.quantity = quantity;
+            this.spent = spent;
+            this.timeMs = timeMs;
+        }
+    }
+
+    private static List<ParsedDedupKey> parseExistingDedupKeys(List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<ParsedDedupKey> out = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            if (key == null) {
+                continue;
+            }
+            String[] parts = key.split("\\|");
+            try {
+                if (parts.length == 7) {
+                    out.add(new ParsedDedupKey(
+                            Integer.parseInt(parts[0]),
+                            parts[1],
+                            Integer.parseInt(parts[2]),
+                            Long.parseLong(parts[3]),
+                            Integer.parseInt(parts[4]),
+                            Long.parseLong(parts[5]),
+                            Long.parseLong(parts[6])));
+                } else if (parts.length == 5) {
+                    // Legacy 5-part key: itemId|state|price|qty|timeMs
+                    out.add(new ParsedDedupKey(
+                            Integer.parseInt(parts[0]),
+                            parts[1],
+                            -1,
+                            Long.parseLong(parts[2]),
+                            Integer.parseInt(parts[3]),
+                            0L,
+                            Long.parseLong(parts[4])));
+                }
+            } catch (NumberFormatException ignored) {
+                // Skip malformed historical key
+            }
+        }
+        return out;
+    }
+
+    private static boolean matchesExistingLiveTrade(ImportedOffer offer, List<ParsedDedupKey> existingKeys) {
+        for (ParsedDedupKey existing : existingKeys) {
+            if (existing.itemId != offer.itemId
+                    || existing.quantity != offer.quantity
+                    || existing.price != offer.price
+                    || !existing.state.equals(offer.state)) {
+                continue;
+            }
+            if (existing.slot >= 0 && offer.slot >= 0 && existing.slot != offer.slot) {
+                continue;
+            }
+            if (existing.spent > 0L && offer.spent > 0L && existing.spent != offer.spent) {
+                continue;
+            }
+            if (Math.abs(existing.timeMs - offer.timeMs) <= LIVE_IMPORT_FUZZY_WINDOW_MS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static final class ImportedOffer {
         final int itemId;
         final String itemName;
         final boolean isBuy;
         final String state;
+        final int slot;
         final long price;
         final int quantity;
         final long spent;
@@ -760,6 +1185,7 @@ public class FlipLogEngine {
                 String itemName,
                 boolean isBuy,
                 String state,
+                int slot,
                 long price,
                 int quantity,
                 long spent,
@@ -768,6 +1194,7 @@ public class FlipLogEngine {
             this.itemName = itemName;
             this.isBuy = isBuy;
             this.state = state;
+            this.slot = slot;
             this.price = price;
             this.quantity = quantity;
             this.spent = spent;
@@ -775,7 +1202,7 @@ public class FlipLogEngine {
         }
 
         String dedupKey() {
-            return itemId + "|" + state + "|" + price + "|" + quantity + "|" + timeMs;
+            return buildOfferDedupKey(itemId, state, slot, price, quantity, spent, timeMs);
         }
     }
 
@@ -799,8 +1226,62 @@ public class FlipLogEngine {
         return safe;
     }
 
-    private SlotSnapshot[] ensureSlots(String rsn, long nowMs) {
-        return liveSlots.computeIfAbsent(rsn, k -> {
+    private static String rsnKey(String rsn) {
+        return rsn.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String buildSlotFingerprint(
+            int itemId,
+            GrandExchangeOfferState state,
+            long price,
+            int totalQty,
+            int filledQty,
+            long spent) {
+        return itemId + "|" + state.name() + "|" + price + "|" + totalQty + "|" + filledQty + "|" + spent;
+    }
+
+    private static boolean isTerminalFingerprint(String fp) {
+        if (fp == null) {
+            return false;
+        }
+        return fp.contains("|BOUGHT|")
+                || fp.contains("|SOLD|")
+                || fp.contains("|CANCELLED_BUY|")
+                || fp.contains("|CANCELLED_SELL|");
+    }
+
+    private KpiCache getOrCreateKpiCache(String key) {
+        return kpiCaches.computeIfAbsent(key, k -> new KpiCache());
+    }
+
+    private void invalidateKpiCache(String key) {
+        kpiCaches.remove(key);
+    }
+
+    private KpiCache ensureCountStats(String cleanRsn) {
+        String key = rsnKey(cleanRsn);
+        KpiCache cache = getOrCreateKpiCache(key);
+        if (cache.countsValid) {
+            return cache;
+        }
+        int wins = 0;
+        int total = 0;
+        for (FlipRecord rec : getOrLoadLedger(cleanRsn).flips) {
+            if (!rec.marginCheck) {
+                total++;
+                if (rec.netProfit > 0L) {
+                    wins++;
+                }
+            }
+        }
+        cache.winsExclMc = wins;
+        cache.totalFlipsExclMc = total;
+        cache.countsValid = true;
+        return cache;
+    }
+
+    private SlotSnapshot[] ensureSlots(String normalizedKey, long nowMs) {
+        return liveSlots.computeIfAbsent(normalizedKey, k -> {
             SlotSnapshot[] arr = new SlotSnapshot[8];
             for (int i = 0; i < 8; i++) {
                 arr[i] = SlotSnapshot.empty(i, nowMs);
@@ -810,20 +1291,22 @@ public class FlipLogEngine {
     }
 
     private RsnLedgerState getOrLoadLedger(String rsn) {
-        RsnLedgerState existing = ledgers.get(rsn);
+        String cleanRsn = rsn.trim();
+        String key = rsnKey(cleanRsn);
+        RsnLedgerState existing = ledgers.get(key);
         if (existing != null) {
             return existing;
         }
-        File file = ledgerFile(rsn);
+        File file = ledgerFile(cleanRsn);
         if (file.isFile()) {
-            RsnLedgerState parsed = readLedgerSafely(file, rsn);
+            RsnLedgerState parsed = readLedgerSafely(file, cleanRsn);
             if (parsed != null) {
-                ledgers.put(parsed.rsn, parsed);
+                ledgers.put(key, parsed);
                 return parsed;
             }
         }
-        RsnLedgerState fresh = new RsnLedgerState(rsn);
-        ledgers.put(rsn, fresh);
+        RsnLedgerState fresh = new RsnLedgerState(cleanRsn);
+        ledgers.put(key, fresh);
         return fresh;
     }
 
@@ -838,7 +1321,9 @@ public class FlipLogEngine {
         for (File file : files) {
             RsnLedgerState parsed = readLedgerSafely(file, null);
             if (parsed != null && parsed.rsn != null && !parsed.rsn.trim().isEmpty()) {
-                ledgers.put(parsed.rsn.trim(), parsed);
+                String clean = parsed.rsn.trim();
+                parsed.rsn = clean;
+                ledgers.put(rsnKey(clean), parsed);
             }
         }
     }
@@ -909,6 +1394,18 @@ public class FlipLogEngine {
         } else {
             ledger.importedOfferKeys.removeIf(k -> k == null || k.isEmpty());
         }
+        if (ledger.lastOfferFingerprints == null || ledger.lastOfferFingerprints.length != 8) {
+            String[] resized = new String[8];
+            if (ledger.lastOfferFingerprints != null) {
+                System.arraycopy(
+                        ledger.lastOfferFingerprints,
+                        0,
+                        resized,
+                        0,
+                        Math.min(8, ledger.lastOfferFingerprints.length));
+            }
+            ledger.lastOfferFingerprints = resized;
+        }
     }
 
     private void backupCorruptFile(File corruptFile) {
@@ -927,6 +1424,63 @@ public class FlipLogEngine {
     }
 
     private void saveLedger(RsnLedgerState ledger) {
+        if (storageDir == null || ledger == null || ledger.rsn == null || ledger.rsn.trim().isEmpty()) {
+            return;
+        }
+        RsnLedgerState snapshot = snapshotLedger(ledger);
+        if (!asyncPersistence || closed || saveExecutor == null || saveExecutor.isShutdown()) {
+            writeLedgerAtomically(snapshot);
+            return;
+        }
+        String key = rsnKey(snapshot.rsn);
+        pendingSaves.put(key, snapshot);
+        if (scheduledSaveKeys.add(key)) {
+            submitDrain(key);
+        }
+    }
+
+    private void submitDrain(String key) {
+        try {
+            saveExecutor.execute(() -> drainSave(key));
+        } catch (RejectedExecutionException ex) {
+            scheduledSaveKeys.remove(key);
+            RsnLedgerState snap = pendingSaves.remove(key);
+            if (snap != null) {
+                writeLedgerAtomically(snap);
+            }
+        }
+    }
+
+    private void drainSave(String key) {
+        try {
+            RsnLedgerState snapshot;
+            while ((snapshot = pendingSaves.remove(key)) != null) {
+                writeLedgerAtomically(snapshot);
+            }
+        } finally {
+            scheduledSaveKeys.remove(key);
+            if (pendingSaves.containsKey(key) && scheduledSaveKeys.add(key)) {
+                submitDrain(key);
+            }
+        }
+    }
+
+    private static RsnLedgerState snapshotLedger(RsnLedgerState src) {
+        RsnLedgerState copy = new RsnLedgerState(src.rsn);
+        copy.openLots = new ArrayList<>(src.openLots.size());
+        for (OpenLot lot : src.openLots) {
+            copy.openLots.add(new OpenLot(
+                    lot.itemId, lot.itemName, lot.unitPrice, lot.originalQty, lot.remainingQty, lot.openedAtMs));
+        }
+        copy.flips = new ArrayList<>(src.flips);
+        copy.watchlist = new ArrayList<>(src.watchlist);
+        copy.limitEntries = new ArrayList<>(src.limitEntries);
+        copy.importedOfferKeys = new ArrayList<>(src.importedOfferKeys);
+        copy.lastOfferFingerprints = Arrays.copyOf(src.lastOfferFingerprints, 8);
+        return copy;
+    }
+
+    private void writeLedgerAtomically(RsnLedgerState ledger) {
         if (storageDir == null) {
             return;
         }

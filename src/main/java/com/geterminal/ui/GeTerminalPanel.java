@@ -9,6 +9,7 @@ import com.geterminal.model.OpenLot;
 import com.geterminal.model.PriceSeries;
 import com.geterminal.model.SlotSnapshot;
 import com.geterminal.model.WikiItemQuote;
+import com.geterminal.net.LocalBridgeServer;
 import com.geterminal.net.WikiPriceClient;
 import com.geterminal.ui.chart.ChartDataAdapter;
 import com.geterminal.ui.chart.MarginSparkline;
@@ -42,6 +43,7 @@ import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
+import javax.swing.SwingWorker;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import net.runelite.client.ui.PluginPanel;
 
@@ -49,12 +51,15 @@ import net.runelite.client.ui.PluginPanel;
  * Multi-RSN RuneLite sidebar panel with LOG, FLIPS, WATCH, and RADAR views.
  */
 public class GeTerminalPanel extends PluginPanel {
+    private static final long MAX_IMPORT_FILE_BYTES = 25L * 1024L * 1024L;
+
     private final GeTerminalPlugin plugin;
     private final GeTerminalConfig config;
     private final FlipLogEngine flipLogEngine;
     private final WikiPriceClient wikiPriceClient;
 
     private final JComboBox<String> rsnSelector;
+    private final JButton importBtn;
     private final JLabel statusLabel;
     private final JPanel listContainer;
     private final JTextField watchSearchField;
@@ -104,14 +109,14 @@ public class GeTerminalPanel extends PluginPanel {
         JPanel titleActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
         titleActions.setOpaque(false);
 
-        JButton importBtn = styleMiniBtn("IMPORT", false);
+        importBtn = styleMiniBtn("IMPORT", false);
         importBtn.setToolTipText("Import Flipping Utilities .json history into active RSN");
         importBtn.addActionListener(e -> handleImportJson());
         titleActions.add(importBtn);
 
         JButton refreshBtn = styleMiniBtn("SYNC", false);
         refreshBtn.addActionListener(e -> {
-            wikiPriceClient.refreshAllAsync();
+            wikiPriceClient.refreshAllAsync(this::refresh);
             refresh();
         });
         titleActions.add(refreshBtn);
@@ -282,28 +287,56 @@ public class GeTerminalPanel extends PluginPanel {
         if (file == null || !file.isFile()) {
             return;
         }
-        String targetRsn = selectedRsn != null && !selectedRsn.isEmpty()
+        if (file.length() > MAX_IMPORT_FILE_BYTES) {
+            statusLabel.setText("Import rejected: file exceeds 25 MB limit");
+            return;
+        }
+        String resolvedRsn = selectedRsn != null && !selectedRsn.isEmpty()
                 ? selectedRsn
                 : (plugin.getActiveRsn() != null ? plugin.getActiveRsn() : "");
-        if (targetRsn.isEmpty()) {
+        if (resolvedRsn.isEmpty()) {
             String name = file.getName();
             int dot = name.lastIndexOf('.');
-            targetRsn = dot > 0 ? name.substring(0, dot) : name;
-            selectedRsn = targetRsn;
+            resolvedRsn = (dot > 0 ? name.substring(0, dot) : name).trim();
+            if (resolvedRsn.isEmpty()) {
+                statusLabel.setText("Import failed: could not determine RSN");
+                return;
+            }
+            selectedRsn = resolvedRsn;
         }
-        try {
-            String content = Files.readString(file.toPath(), StandardCharsets.UTF_8);
-            int imported = flipLogEngine.importFlippingUtilitiesJson(targetRsn, content);
-            flipLogEngine.applyRetention(
-                    targetRsn,
-                    config.historyRetentionDays(),
-                    config.maxRecordedFlips(),
-                    System.currentTimeMillis());
-            statusLabel.setText("Imported " + imported + " trades for " + targetRsn);
-            refresh();
-        } catch (IOException ex) {
-            statusLabel.setText("Import failed: " + ex.getMessage());
-        }
+        final String targetRsn = resolvedRsn;
+        final int retentionDays = config.historyRetentionDays();
+        final int maxFlips = config.maxRecordedFlips();
+
+        importBtn.setEnabled(false);
+        statusLabel.setText("Importing " + file.getName() + "...");
+
+        new SwingWorker<Integer, Void>() {
+            @Override
+            protected Integer doInBackground() throws IOException {
+                String content = Files.readString(file.toPath(), StandardCharsets.UTF_8);
+                int imported = flipLogEngine.importFlippingUtilitiesJson(targetRsn, content);
+                flipLogEngine.applyRetention(
+                        targetRsn,
+                        retentionDays,
+                        maxFlips,
+                        System.currentTimeMillis());
+                return imported;
+            }
+
+            @Override
+            protected void done() {
+                importBtn.setEnabled(true);
+                try {
+                    int imported = get();
+                    statusLabel.setText("Imported " + imported + " trades for " + targetRsn);
+                    refresh();
+                } catch (Exception ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    statusLabel.setText("Import failed: " + cause.getMessage());
+                }
+            }
+        }.execute();
     }
 
     private void handleAddWatch() {
@@ -334,6 +367,7 @@ public class GeTerminalPanel extends PluginPanel {
 
     private void rebuildList() {
         listContainer.removeAll();
+        renderQueuedFromWebSection();
         String rsn = selectedRsn != null ? selectedRsn : "";
 
         if (rsn.isEmpty()) {
@@ -355,6 +389,80 @@ public class GeTerminalPanel extends PluginPanel {
         if (inspectedItemId > 0) {
             chartCanvas.repaint();
         }
+    }
+
+    private void renderQueuedFromWebSection() {
+        List<LocalBridgeServer.QueuedFlip> queued = plugin.getQueuedFlips();
+        if (queued == null || queued.isEmpty()) {
+            return;
+        }
+        JPanel sectionRow = new JPanel(new BorderLayout(4, 0));
+        sectionRow.setOpaque(false);
+        sectionRow.setBorder(BorderFactory.createEmptyBorder(2, 4, 4, 4));
+        sectionRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, 24));
+
+        JLabel hdr = new JLabel("QUEUED FROM WEB (" + queued.size() + ")");
+        hdr.setFont(TerminalKit.FONT_MICRO);
+        hdr.setForeground(Palette.AMBER_HIGHLIGHT);
+        sectionRow.add(hdr, BorderLayout.WEST);
+
+        JButton clearBtn = styleMiniBtn("CLEAR", false);
+        clearBtn.setForeground(Palette.LOSS_RED);
+        clearBtn.setToolTipText("Clear all queued web flip intents");
+        clearBtn.addActionListener(e -> {
+            plugin.clearQueuedFlips();
+            rebuildList();
+        });
+        sectionRow.add(clearBtn, BorderLayout.EAST);
+        listContainer.add(sectionRow);
+
+        for (int i = 0; i < queued.size(); i++) {
+            final LocalBridgeServer.QueuedFlip q = queued.get(i);
+            JPanel card = makeRowCard(i % 2 == 0);
+            card.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createLineBorder(Palette.AMBER_PRIMARY, 1),
+                    BorderFactory.createEmptyBorder(5, 7, 5, 7)));
+
+            String sideLabel = "sell".equalsIgnoreCase(q.side) ? "SELL" : "BUY";
+            String title = q.itemName != null && !q.itemName.isEmpty() ? q.itemName : ("Item #" + q.itemId);
+            String sub = String.format("%s x%,d · B %s / S %s",
+                    sideLabel,
+                    q.quantity,
+                    TerminalKit.formatGp(q.buyPrice),
+                    TerminalKit.formatGp(q.sellPrice));
+            Color sideCol = "sell".equalsIgnoreCase(q.side) ? Palette.PROFIT_GREEN : Palette.AMBER_HIGHLIGHT;
+
+            JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 3, 0));
+            actions.setOpaque(false);
+
+            long targetPrice = "sell".equalsIgnoreCase(q.side) ? q.sellPrice : q.buyPrice;
+            if (config.enableClickToFill() && targetPrice > 0L) {
+                JButton fillBtn = styleMiniBtn("FILL", true);
+                fillBtn.setToolTipText("Prefill open GE price input box (never submits)");
+                fillBtn.addActionListener(e -> plugin.fillOpenGeInput(targetPrice, GeTerminalPlugin.InputFillMode.PRICE));
+                actions.add(fillBtn);
+            }
+
+            JButton dismissBtn = styleMiniBtn("X", false);
+            dismissBtn.setForeground(Palette.LOSS_RED);
+            dismissBtn.setToolTipText("Dismiss queued flip");
+            dismissBtn.addActionListener(e -> {
+                plugin.dismissQueuedFlip(q.itemId);
+                rebuildList();
+            });
+            actions.add(dismissBtn);
+
+            populateCard(card, title, sub, sideLabel, sideCol, actions);
+            card.addMouseListener(new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    inspectItem(q.itemId);
+                }
+            });
+            listContainer.add(card);
+            listContainer.add(Box.createVerticalStrut(4));
+        }
+        listContainer.add(Box.createVerticalStrut(4));
     }
 
     private void inspectItem(int itemId) {
@@ -510,7 +618,11 @@ public class GeTerminalPanel extends PluginPanel {
                 long[] agg = byItem.computeIfAbsent(f.itemId, k -> new long[3]);
                 agg[0] += 1L;
                 agg[1] += f.quantity;
-                agg[2] += f.netProfit;
+                try {
+                    agg[2] = Math.addExact(agg[2], f.netProfit);
+                } catch (ArithmeticException overflow) {
+                    agg[2] = f.netProfit >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
+                }
                 names.putIfAbsent(f.itemId, f.itemName);
             }
             addSectionLabel("REALIZED BY ITEM (" + byItem.size() + ")");
@@ -606,8 +718,8 @@ public class GeTerminalPanel extends PluginPanel {
 
             if (config.enableClickToFill() && q.instantBuy > 0L) {
                 JButton fillBtn = styleMiniBtn("FILL", true);
-                fillBtn.setToolTipText("Prefill open GE chat input box (never submits)");
-                fillBtn.addActionListener(e -> plugin.fillOpenGeInput(q.instantBuy));
+                fillBtn.setToolTipText("Prefill open GE price input box (never submits)");
+                fillBtn.addActionListener(e -> plugin.fillOpenGeInput(q.instantBuy, GeTerminalPlugin.InputFillMode.PRICE));
                 actions.add(fillBtn);
             }
 
@@ -640,10 +752,12 @@ public class GeTerminalPanel extends PluginPanel {
         left.setOpaque(false);
         left.setMinimumSize(new Dimension(0, 0));
         JLabel tLbl = new JLabel(title);
+        tLbl.putClientProperty("html.disable", Boolean.TRUE);
         tLbl.setFont(TerminalKit.FONT_HEADER);
         tLbl.setForeground(Palette.AMBER_HIGHLIGHT);
         tLbl.setToolTipText(title);
         JLabel sLbl = new JLabel(sub);
+        sLbl.putClientProperty("html.disable", Boolean.TRUE);
         sLbl.setFont(TerminalKit.FONT_MICRO);
         sLbl.setForeground(Palette.MUTED_LABEL);
         sLbl.setToolTipText(sub);
@@ -654,6 +768,7 @@ public class GeTerminalPanel extends PluginPanel {
         right.setLayout(new BoxLayout(right, BoxLayout.Y_AXIS));
         right.setOpaque(false);
         JLabel rLbl = new JLabel(rightText);
+        rLbl.putClientProperty("html.disable", Boolean.TRUE);
         rLbl.setFont(TerminalKit.FONT_BODY);
         rLbl.setForeground(rightCol);
         rLbl.setAlignmentX(RIGHT_ALIGNMENT);

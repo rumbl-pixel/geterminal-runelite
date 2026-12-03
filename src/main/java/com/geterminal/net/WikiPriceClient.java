@@ -10,6 +10,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -41,6 +43,7 @@ public class WikiPriceClient {
     private static final long BASE_BACKOFF_MS = 15_000L;
     private static final long MAX_BACKOFF_MS = 300_000L;
     private static final long SERIES_FAIL_COOLDOWN_MS = 30_000L;
+    static final int MAX_SERIES_CACHE_SIZE = 96;
 
     public static final class MappingMeta {
         public final int id;
@@ -92,7 +95,13 @@ public class WikiPriceClient {
 
     private volatile Map<Integer, MappingMeta> mapping = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, WikiItemQuote> quotes = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, PriceSeries> seriesCache = new ConcurrentHashMap<>();
+    private final Object seriesCacheLock = new Object();
+    private final Map<String, PriceSeries> seriesCache = new LinkedHashMap<String, PriceSeries>(128, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, PriceSeries> eldest) {
+            return size() > MAX_SERIES_CACHE_SIZE;
+        }
+    };
     private final Set<String> seriesInFlight = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, Long> seriesBackoffUntilMs = new ConcurrentHashMap<>();
     private final Set<String> endpointsInFlight = ConcurrentHashMap.newKeySet();
@@ -146,7 +155,57 @@ public class WikiPriceClient {
     }
 
     public PriceSeries getSeries(int itemId, String timestep) {
-        return seriesCache.get(seriesKey(itemId, timestep));
+        String key = seriesKey(itemId, timestep);
+        long now = System.currentTimeMillis();
+        long ttl = ttlForTimestep(timestep);
+        synchronized (seriesCacheLock) {
+            PriceSeries cached = seriesCache.get(key);
+            if (cached != null && cached.isExpired(now, ttl * 2L)) {
+                seriesCache.remove(key);
+                return null;
+            }
+            return cached;
+        }
+    }
+
+    int getSeriesCacheSize() {
+        synchronized (seriesCacheLock) {
+            return seriesCache.size();
+        }
+    }
+
+    void putSeriesForTest(PriceSeries series) {
+        if (series == null) {
+            return;
+        }
+        putSeries(seriesKey(series.itemId, series.timestep), series, System.currentTimeMillis());
+    }
+
+    private void putSeries(String key, PriceSeries series, long nowMs) {
+        synchronized (seriesCacheLock) {
+            evictExpiredSeriesLocked(nowMs);
+            seriesCache.put(key, series);
+        }
+    }
+
+    private void evictExpiredSeriesLocked(long nowMs) {
+        Iterator<Map.Entry<String, PriceSeries>> it = seriesCache.entrySet().iterator();
+        while (it.hasNext()) {
+            PriceSeries s = it.next().getValue();
+            if (s == null || s.isExpired(nowMs, ttlForTimestep(s.timestep) * 2L)) {
+                it.remove();
+            }
+        }
+    }
+
+    private void pruneSeriesBackoff(long nowMs) {
+        if (seriesBackoffUntilMs.size() > MAX_SERIES_CACHE_SIZE) {
+            seriesBackoffUntilMs.entrySet().removeIf(e -> e.getValue() == null || nowMs >= e.getValue());
+        }
+    }
+
+    private static long ttlForTimestep(String timestep) {
+        return "1h".equals(timestep) ? TTL_1H_MS : TTL_5M_MS;
     }
 
     public List<WikiItemQuote> findQuotesByName(String query, int limit) {
@@ -273,8 +332,11 @@ public class WikiPriceClient {
         if (blockedUntil != null && now < blockedUntil) {
             return;
         }
-        PriceSeries cached = seriesCache.get(key);
-        long ttl = "1h".equals(timestep) ? TTL_1H_MS : TTL_5M_MS;
+        PriceSeries cached;
+        synchronized (seriesCacheLock) {
+            cached = seriesCache.get(key);
+        }
+        long ttl = ttlForTimestep(timestep);
         if (cached != null && !cached.isExpired(now, ttl)) {
             return;
         }
@@ -287,19 +349,22 @@ public class WikiPriceClient {
                 long doneNow = System.currentTimeMillis();
                 PriceSeries parsed = parseTimeseries(gson, itemId, timestep, body, doneNow);
                 if (parsed != null) {
-                    seriesCache.put(key, parsed);
+                    putSeries(key, parsed, doneNow);
                     seriesBackoffUntilMs.remove(key);
                     if (onLoaded != null) {
                         onLoaded.run();
                     }
                 } else {
                     seriesBackoffUntilMs.put(key, doneNow + SERIES_FAIL_COOLDOWN_MS);
+                    pruneSeriesBackoff(doneNow);
                 }
             } finally {
                 seriesInFlight.remove(key);
             }
         }, () -> {
-            seriesBackoffUntilMs.put(key, System.currentTimeMillis() + SERIES_FAIL_COOLDOWN_MS);
+            long failNow = System.currentTimeMillis();
+            seriesBackoffUntilMs.put(key, failNow + SERIES_FAIL_COOLDOWN_MS);
+            pruneSeriesBackoff(failNow);
             seriesInFlight.remove(key);
         });
     }
@@ -543,6 +608,12 @@ public class WikiPriceClient {
                 .build();
         Call call = httpClient.newCall(req);
         activeCalls.add(call);
+        if (closed.get()) {
+            activeCalls.remove(call);
+            call.cancel();
+            if (onError != null) onError.run();
+            return;
+        }
         call.enqueue(new Callback() {
             @Override
             public void onFailure(Call c, IOException e) {

@@ -13,6 +13,7 @@ public class RsnLedgerState {
     public List<Integer> watchlist = new ArrayList<>();
     public List<LimitEntry> limitEntries = new ArrayList<>();
     public List<String> importedOfferKeys = new ArrayList<>();
+    public String[] lastOfferFingerprints = new String[8];
 
     public RsnLedgerState() {
     }

@@ -132,4 +132,20 @@ public class WikiPriceClientTest {
             okHttp.connectionPool().evictAll();
         }
     }
+
+    @Test
+    public void testSeriesCacheEvictsLruBeyondMaxSize() {
+        WikiPriceClient client = new WikiPriceClient(new OkHttpClient(), new Gson());
+        try {
+            long now = System.currentTimeMillis();
+            for (int i = 1; i <= WikiPriceClient.MAX_SERIES_CACHE_SIZE + 25; i++) {
+                client.putSeriesForTest(new PriceSeries(
+                        i, "5m", new long[]{1000L}, new long[]{100L}, new long[]{90L},
+                        new long[]{1L}, new long[]{1L}, now));
+            }
+            assertTrue(client.getSeriesCacheSize() <= WikiPriceClient.MAX_SERIES_CACHE_SIZE);
+        } finally {
+            client.shutdown();
+        }
+    }
 }

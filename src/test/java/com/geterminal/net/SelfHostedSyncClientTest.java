@@ -246,6 +246,159 @@ public class SelfHostedSyncClientTest {
             }
         };
         assertFalse(client.postTradeAsync(malformedUrlConfig, validBuy));
+
+        // Remote cleartext HTTP must be rejected (HTTPS required for non-loopback hosts)
+        GeTerminalConfig cleartextRemoteCfg = new GeTerminalConfig() {
+            @Override
+            public boolean enableSelfHostedSync() {
+                return true;
+            }
+
+            @Override
+            public String syncEndpointUrl() {
+                return "http://example.com/api/trades";
+            }
+
+            @Override
+            public String syncBearerToken() {
+                return "test-secret-token";
+            }
+        };
+        assertFalse(client.postTradeAsync(cleartextRemoteCfg, validBuy));
+
+        // CRLF / invalid whitespace in bearer token must be rejected
+        GeTerminalConfig invalidTokenCfg = new GeTerminalConfig() {
+            @Override
+            public boolean enableSelfHostedSync() {
+                return true;
+            }
+
+            @Override
+            public String syncEndpointUrl() {
+                return "https://example.com/api/trades";
+            }
+
+            @Override
+            public String syncBearerToken() {
+                return "bad\r\ntoken";
+            }
+        };
+        assertFalse(client.postTradeAsync(invalidTokenCfg, validBuy));
+        client.shutdown();
+    }
+
+    @Test
+    public void testRetriesTransient503AndDoesNotFollowRedirects() throws Exception {
+        final AtomicInteger attempts = new AtomicInteger(0);
+        final AtomicInteger redirectTargetsHit = new AtomicInteger(0);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/flaky", exchange -> {
+            int n = attempts.incrementAndGet();
+            int status = n <= 2 ? 503 : 201;
+            byte[] resp = (status == 201 ? "{\"ok\":true}" : "{\"error\":\"cold start\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(status, resp.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(resp);
+            }
+        });
+        server.createContext("/redirect", exchange -> {
+            exchange.getResponseHeaders().add("Location", "/target");
+            exchange.sendResponseHeaders(301, -1);
+            exchange.close();
+        });
+        server.createContext("/target", exchange -> {
+            redirectTargetsHit.incrementAndGet();
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        OkHttpClient okHttp = new OkHttpClient();
+        SelfHostedSyncClient client = new SelfHostedSyncClient(okHttp, new Gson(), 25L, 3);
+        try {
+            int port = server.getAddress().getPort();
+            TradeEvent event = TradeEvent.builder()
+                    .rsn("r umbl")
+                    .slot(0)
+                    .itemId(4151)
+                    .itemName("Abyssal whip")
+                    .state("BOUGHT")
+                    .price(1_500_000L)
+                    .totalQty(1L)
+                    .filledQty(1L)
+                    .spent(1_500_000L)
+                    .tax(0L)
+                    .timestamp(TS_2026)
+                    .build();
+
+            // 1. Retries 503 twice and succeeds on 3rd attempt
+            CountDownLatch retryLatch = new CountDownLatch(1);
+            AtomicBoolean retryOk = new AtomicBoolean(false);
+            AtomicInteger retryCode = new AtomicInteger(0);
+            GeTerminalConfig flakyCfg = new GeTerminalConfig() {
+                @Override
+                public boolean enableSelfHostedSync() {
+                    return true;
+                }
+
+                @Override
+                public String syncEndpointUrl() {
+                    return "http://127.0.0.1:" + port + "/flaky";
+                }
+
+                @Override
+                public String syncBearerToken() {
+                    return "valid-token";
+                }
+            };
+            assertTrue(client.postTradeAsync(flakyCfg, event, (ok, code) -> {
+                retryOk.set(ok);
+                retryCode.set(code);
+                retryLatch.countDown();
+            }));
+            assertTrue(retryLatch.await(5, TimeUnit.SECONDS));
+            assertTrue(retryOk.get());
+            assertEquals(201, retryCode.get());
+            assertEquals(3, attempts.get());
+
+            // 2. 301 redirect is NOT followed
+            CountDownLatch redirLatch = new CountDownLatch(1);
+            AtomicBoolean redirOk = new AtomicBoolean(true);
+            AtomicInteger redirCode = new AtomicInteger(0);
+            GeTerminalConfig redirCfg = new GeTerminalConfig() {
+                @Override
+                public boolean enableSelfHostedSync() {
+                    return true;
+                }
+
+                @Override
+                public String syncEndpointUrl() {
+                    return "http://127.0.0.1:" + port + "/redirect";
+                }
+
+                @Override
+                public String syncBearerToken() {
+                    return "valid-token";
+                }
+            };
+            assertTrue(client.postTradeAsync(redirCfg, event, (ok, code) -> {
+                redirOk.set(ok);
+                redirCode.set(code);
+                redirLatch.countDown();
+            }));
+            assertTrue(redirLatch.await(5, TimeUnit.SECONDS));
+            assertFalse(redirOk.get());
+            assertEquals(301, redirCode.get());
+            assertEquals(0, redirectTargetsHit.get());
+        } finally {
+            client.shutdown();
+            server.stop(0);
+            okHttp.dispatcher().executorService().shutdown();
+            okHttp.connectionPool().evictAll();
+        }
     }
 
     @Test
